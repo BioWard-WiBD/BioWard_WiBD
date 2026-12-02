@@ -1,0 +1,30 @@
+# Environment variables and API keys
+.env
+.env.*
+!.env.template
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE and operating system files
+.DS_Store
+.idea/
+.vscode/
+
+# Test and coverage files
+.pytest_cache/
+.coverage
+htmlcov/
+
+# BioWard runtime databases
+*.db
+*.sqlite3
+*.db-wal
+*.db-shm

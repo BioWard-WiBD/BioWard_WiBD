@@ -36,6 +36,7 @@ class BioWardStorage:
                     self_audit_json TEXT,
                     redacted_payload_json TEXT,
                     escalation_reason TEXT,
+                    pharmacy_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -66,8 +67,27 @@ class BioWardStorage:
                     updated_by TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS patient_responses (
+                    response_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL,
+                    patient_id TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (case_id) REFERENCES cases(case_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS patient_user_mappings (
+                    base44_user_id TEXT PRIMARY KEY,
+                    patient_id TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
+            if "pharmacy_id" not in cols:
+                conn.execute("ALTER TABLE cases ADD COLUMN pharmacy_id TEXT")
 
     def save_case(
         self,
@@ -79,6 +99,7 @@ class BioWardStorage:
         self_audit: Optional[Dict[str, Any]],
         redacted_payload: Optional[Dict[str, Any]],
         escalation_reason: Optional[str],
+        pharmacy_id: Optional[str] = None,
     ) -> None:
         now = _utc_now()
         with self._connect() as conn:
@@ -88,8 +109,8 @@ class BioWardStorage:
                     case_id, report_json, status, steps_taken,
                     reasoning_trace_json, self_audit_json,
                     redacted_payload_json, escalation_reason,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pharmacy_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(case_id) DO UPDATE SET
                     report_json = excluded.report_json,
                     status = excluded.status,
@@ -98,6 +119,7 @@ class BioWardStorage:
                     self_audit_json = excluded.self_audit_json,
                     redacted_payload_json = excluded.redacted_payload_json,
                     escalation_reason = excluded.escalation_reason,
+                    pharmacy_id = COALESCE(excluded.pharmacy_id, cases.pharmacy_id),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -109,6 +131,7 @@ class BioWardStorage:
                     json.dumps(self_audit) if self_audit is not None else None,
                     json.dumps(redacted_payload) if redacted_payload is not None else None,
                     escalation_reason,
+                    pharmacy_id,
                     now,
                     now,
                 ),
@@ -147,6 +170,7 @@ class BioWardStorage:
             "self_audit": json.loads(row["self_audit_json"]) if row["self_audit_json"] else None,
             "redacted_payload": json.loads(row["redacted_payload_json"]) if row["redacted_payload_json"] else None,
             "escalation_reason": row["escalation_reason"],
+            "pharmacy_id": row["pharmacy_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -175,6 +199,52 @@ class BioWardStorage:
                 (case_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def record_patient_response(
+        self,
+        response_id: str,
+        case_id: str,
+        patient_id: str,
+        response: str,
+        note: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO patient_responses (response_id, case_id, patient_id, response, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (response_id, case_id, patient_id, response, note, _utc_now()),
+            )
+
+    def get_patient_responses_for_case(self, case_id: str) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM patient_responses WHERE case_id = ? ORDER BY created_at ASC",
+                (case_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_patient_user_mapping(self, base44_user_id: str, patient_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO patient_user_mappings (base44_user_id, patient_id, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(base44_user_id) DO UPDATE SET
+                    patient_id = excluded.patient_id,
+                    updated_at = excluded.updated_at
+                """,
+                (base44_user_id, patient_id, _utc_now()),
+            )
+
+    def get_patient_id_for_user(self, base44_user_id: str) -> Optional[str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT patient_id FROM patient_user_mappings WHERE base44_user_id = ?",
+                (base44_user_id,),
+            ).fetchone()
+        return row["patient_id"] if row else None
 
     def append_audit_log(
         self,

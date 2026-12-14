@@ -7,7 +7,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from src.agents import AgentOutcomeStatus, OrchestratorAgent
-from src.auth import AuthenticatedUser, require_roles
+from src.auth import (
+    ROLE_ADMINISTRATOR,
+    ROLE_PATIENT,
+    ROLE_PHARMACIST,
+    AuthenticatedUser,
+    require_roles,
+    validate_auth_configuration,
+)
 from src.storage import BioWardStorage
 from src.tools import AgentHaltError, RUNTIME_CONTROL, submit_insurance_report
 
@@ -43,6 +50,16 @@ class CaseDecisionRequest(BaseModel):
     note: str = Field(..., min_length=1, max_length=1000)
 
 
+class PatientResponseRequest(BaseModel):
+    response: Literal["confirm", "dispute"]
+    note: str = Field(default="", max_length=1000)
+
+
+class PatientMappingRequest(BaseModel):
+    base44_user_id: str = Field(..., min_length=1, max_length=200)
+    patient_id: str = Field(..., min_length=1, max_length=200)
+
+
 class HaltRequest(BaseModel):
     halted: bool
     reason: str = Field(default="Administrator emergency halt", min_length=1, max_length=500)
@@ -58,19 +75,31 @@ def _sync_runtime_halt(storage: BioWardStorage) -> None:
 
 
 def create_app(db_path: Optional[str] = None) -> FastAPI:
-    app = FastAPI(title="BioWard API", version="0.1.0")
+    validate_auth_configuration()
+    app = FastAPI(
+        title="BioWard API",
+        version="0.1.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None
+    )
     storage = BioWardStorage(db_path=db_path)
     _sync_runtime_halt(storage)
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
-        return {"status": "ok", "agent_halted": RUNTIME_CONTROL.is_halted}
+        return {"status": "ok"}
 
     @app.post("/cases", status_code=status.HTTP_201_CREATED)
     def create_case(
         payload: CaseCreateRequest,
-        user: AuthenticatedUser = Depends(require_roles("analyst", "reviewer", "admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_PHARMACIST, ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
+        if user.role == ROLE_PHARMACIST and not user.pharmacy_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Pharmacist account has no verified pharmacy association.",
+            )
         _sync_runtime_halt(storage)
         report = payload.to_base44_report()
         agent = OrchestratorAgent(require_human_approval=True)
@@ -102,6 +131,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             self_audit=self_audit_dict,
             redacted_payload=result.redacted_payload,
             escalation_reason=result.escalation_reason,
+            pharmacy_id=user.pharmacy_id,
         )
         storage.append_audit_log(
             case_id=result.case_id,
@@ -115,19 +145,71 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.get("/cases/{case_id}")
     def get_case(
         case_id: str,
-        user: AuthenticatedUser = Depends(require_roles("analyst", "reviewer", "admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_PATIENT, ROLE_PHARMACIST, ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
         case = storage.get_case(case_id)
         if case is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
+        if user.role == ROLE_PATIENT:
+            mapped_patient_id = storage.get_patient_id_for_user(user.user_id)
+            case_patient_id = (case.get("report") or {}).get("patient_id")
+            if not mapped_patient_id or not case_patient_id or case_patient_id != mapped_patient_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Patients can only view their own mapped cases.",
+                )
+        elif user.role == ROLE_PHARMACIST:
+            if not user.pharmacy_id or not case.get("pharmacy_id") or case["pharmacy_id"] != user.pharmacy_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Pharmacists can only view cases from their assigned pharmacy.",
+                )
         case["approvals"] = storage.get_approvals_for_case(case_id)
+        case["patient_responses"] = storage.get_patient_responses_for_case(case_id)
         return case
+
+    @app.post("/cases/{case_id}/patient-response")
+    def submit_patient_response(
+        case_id: str,
+        body: PatientResponseRequest,
+        user: AuthenticatedUser = Depends(require_roles(ROLE_PATIENT)),
+    ) -> Dict[str, Any]:
+        case = storage.get_case(case_id)
+        if case is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
+        mapped_patient_id = storage.get_patient_id_for_user(user.user_id)
+        case_patient_id = (case.get("report") or {}).get("patient_id")
+        if not mapped_patient_id or not case_patient_id or case_patient_id != mapped_patient_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Patients can only respond to their own mapped cases.",
+            )
+        response_id = f"PATRESP-{uuid.uuid4().hex[:8].upper()}"
+        storage.record_patient_response(
+            response_id=response_id,
+            case_id=case_id,
+            patient_id=user.user_id,
+            response=body.response,
+            note=body.note,
+        )
+        storage.append_audit_log(
+            case_id=case_id,
+            item_id=response_id,
+            actor=user.user_id,
+            action=f"patient_{body.response}",
+            details={"response": body.response, "note": body.note},
+        )
+        updated = storage.get_case(case_id)
+        assert updated is not None
+        updated["approvals"] = storage.get_approvals_for_case(case_id)
+        updated["patient_responses"] = storage.get_patient_responses_for_case(case_id)
+        return updated
 
     @app.post("/cases/{case_id}/decision")
     def decide_case(
         case_id: str,
         body: CaseDecisionRequest,
-        user: AuthenticatedUser = Depends(require_roles("reviewer", "admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
         _sync_runtime_halt(storage)
         case = storage.get_case(case_id)
@@ -216,14 +298,14 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.get("/audit-logs")
     def list_audit_logs(
         case_id: Optional[str] = Query(default=None),
-        user: AuthenticatedUser = Depends(require_roles("analyst", "reviewer", "admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
         logs = storage.get_audit_logs(case_id=case_id)
         return {"count": len(logs), "logs": logs}
 
     @app.get("/admin/halt")
     def get_halt_status(
-        user: AuthenticatedUser = Depends(require_roles("analyst", "reviewer", "admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
         _sync_runtime_halt(storage)
         return storage.get_halt_state()
@@ -231,7 +313,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
     @app.post("/admin/halt")
     def set_halt_status(
         body: HaltRequest,
-        user: AuthenticatedUser = Depends(require_roles("admin")),
+        user: AuthenticatedUser = Depends(require_roles(ROLE_ADMINISTRATOR)),
     ) -> Dict[str, Any]:
         if body.halted:
             RUNTIME_CONTROL.trigger_halt(body.reason)
@@ -248,6 +330,30 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             details={"halted": body.halted, "reason": body.reason},
         )
         return storage.get_halt_state()
+
+    @app.post("/admin/patient-mappings")
+    def set_patient_mapping(
+        body: PatientMappingRequest,
+        user: AuthenticatedUser = Depends(require_roles(ROLE_ADMINISTRATOR)),
+    ) -> Dict[str, Any]:
+        storage.set_patient_user_mapping(
+            base44_user_id=body.base44_user_id.strip(),
+            patient_id=body.patient_id.strip(),
+        )
+        storage.append_audit_log(
+            case_id="SYSTEM",
+            item_id=f"map-{uuid.uuid4().hex[:8]}",
+            actor=user.user_id,
+            action="patient_mapping_updated",
+            details={
+                "base44_user_id": body.base44_user_id.strip(),
+                "patient_id": body.patient_id.strip(),
+            },
+        )
+        return {
+            "base44_user_id": body.base44_user_id.strip(),
+            "patient_id": body.patient_id.strip(),
+        }
 
     return app
 

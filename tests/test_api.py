@@ -102,6 +102,91 @@ def test_authentication_required_and_invalid_rejected(client: TestClient) -> Non
     assert resp_invalid.status_code == 401
 
 
+def test_duplicate_case_id_rejected_and_preserves_existing_record(client: TestClient) -> None:
+    create_resp = client.post("/cases", json=SYNTHETIC_FRAUD_CASE, headers=PHARMACIST_HEADERS)
+    assert create_resp.status_code == 201
+    case_id = SYNTHETIC_FRAUD_CASE["case_id"]
+
+    # Same pharmacy duplicate submission is rejected with 409
+    dup_resp = client.post("/cases", json=SYNTHETIC_FRAUD_CASE, headers=PHARMACIST_HEADERS)
+    assert dup_resp.status_code == 409
+
+    # Cross-pharmacy overwrite attempt is rejected with 409 and does not overwrite ownership
+    cross_payload = dict(SYNTHETIC_FRAUD_CASE, medication="Tampered Med")
+    cross_resp = client.post("/cases", json=cross_payload, headers=OTHER_PHARMACIST_HEADERS)
+    assert cross_resp.status_code == 409
+
+    admin_case = client.get(f"/cases/{case_id}", headers=ADMIN_HEADERS).json()
+    assert admin_case["pharmacy_id"] == "PHARM-SITE-01"
+    assert admin_case["report"]["medication"] == "Ozempic 1mg"
+
+
+def test_role_specific_response_filtering(client: TestClient) -> None:
+    # Pharmacist POST /cases response is filtered
+    create_resp = client.post("/cases", json=SYNTHETIC_FRAUD_CASE, headers=PHARMACIST_HEADERS)
+    assert create_resp.status_code == 201
+    pharm_post = create_resp.json()
+    assert pharm_post["case_id"] == SYNTHETIC_FRAUD_CASE["case_id"]
+    assert pharm_post["pharmacy_id"] == "PHARM-SITE-01"
+    assert "pickup_info" in pharm_post
+    for forbidden in ("reasoning_trace", "self_audit", "redacted_payload", "approvals", "report"):
+        assert forbidden not in pharm_post
+
+    # Pharmacist GET /cases/{case_id} response is filtered
+    pharm_get = client.get(
+        f"/cases/{SYNTHETIC_FRAUD_CASE['case_id']}", headers=PHARMACIST_HEADERS
+    ).json()
+    for forbidden in ("reasoning_trace", "self_audit", "redacted_payload", "approvals", "report"):
+        assert forbidden not in pharm_get
+
+    # Patient GET and POST /patient-response are filtered
+    client.post(
+        "/admin/patient-mappings",
+        json={"base44_user_id": "b44-patient-1", "patient_id": "PAT-1001"},
+        headers=ADMIN_HEADERS,
+    )
+    pat_get = client.get(
+        f"/cases/{SYNTHETIC_FRAUD_CASE['case_id']}", headers=PATIENT_HEADERS
+    ).json()
+    assert "next_steps" in pat_get
+    assert "patient_responses" in pat_get
+    for forbidden in (
+        "reasoning_trace",
+        "self_audit",
+        "redacted_payload",
+        "approvals",
+        "report",
+        "escalation_reason",
+        "pharmacy_id",
+    ):
+        assert forbidden not in pat_get
+
+    pat_resp = client.post(
+        f"/cases/{SYNTHETIC_FRAUD_CASE['case_id']}/patient-response",
+        json={"response": "confirm", "note": "Confirmed"},
+        headers=PATIENT_HEADERS,
+    ).json()
+    for forbidden in (
+        "reasoning_trace",
+        "self_audit",
+        "redacted_payload",
+        "approvals",
+        "report",
+        "escalation_reason",
+        "pharmacy_id",
+    ):
+        assert forbidden not in pat_resp
+
+    # Administrator receives complete investigation record
+    admin_get = client.get(
+        f"/cases/{SYNTHETIC_FRAUD_CASE['case_id']}", headers=ADMIN_HEADERS
+    ).json()
+    assert "reasoning_trace" in admin_get
+    assert "self_audit" in admin_get
+    assert "redacted_payload" in admin_get
+    assert "report" in admin_get
+
+
 def test_role_based_permissions(client: TestClient) -> None:
     create_resp = client.post("/cases", json=SYNTHETIC_FRAUD_CASE, headers=PHARMACIST_HEADERS)
     assert create_resp.status_code == 201
@@ -277,7 +362,9 @@ def test_explicit_human_approval_and_rejection(client: TestClient) -> None:
     assert create_resp.status_code == 201
     data = create_resp.json()
     assert data["status"] == "PENDING_HUMAN_APPROVAL"
-    assert data["redacted_payload"] is not None
+    assert "redacted_payload" not in data
+    admin_data = client.get(f"/cases/{data['case_id']}", headers=ADMIN_HEADERS).json()
+    assert admin_data["redacted_payload"] is not None
 
     # 2. Reviewer approves -> submits redacted insurance report
     approve_resp = client.post(

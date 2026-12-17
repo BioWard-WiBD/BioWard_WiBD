@@ -15,7 +15,7 @@ from src.auth import (
     require_roles,
     validate_auth_configuration,
 )
-from src.storage import BioWardStorage
+from src.storage import BioWardStorage, DuplicateCaseError
 from src.tools import AgentHaltError, RUNTIME_CONTROL, submit_insurance_report
 
 
@@ -65,6 +65,50 @@ class HaltRequest(BaseModel):
     reason: str = Field(default="Administrator emergency halt", min_length=1, max_length=500)
 
 
+def _patient_next_steps(case_status: str) -> str:
+    if case_status in ("PENDING_HUMAN_APPROVAL", "ESCALATED_HUMAN_REVIEW"):
+        return "Please confirm or dispute this transaction using the patient response action."
+    if case_status == "SUBMITTED_INSURANCE_REPORT":
+        return "Review complete. No further patient action is required."
+    if case_status == "REJECTED_BY_HUMAN":
+        return "This case was closed by an administrator."
+    return "Your case is under review."
+
+
+def _filter_case_for_role(case: Dict[str, Any], role: str) -> Dict[str, Any]:
+    if role == ROLE_ADMINISTRATOR:
+        return case
+    if role == ROLE_PHARMACIST:
+        report = case.get("report") or {}
+        pickup_fields = (
+            "case_id",
+            "patient_id",
+            "medication",
+            "pharmacy_location",
+            "pharmacist_note",
+            "rx_id",
+            "incident_timestamp",
+            "pharmacist_id",
+        )
+        return {
+            "case_id": case["case_id"],
+            "pharmacy_id": case.get("pharmacy_id"),
+            "status": case["status"],
+            "escalation_reason": case.get("escalation_reason"),
+            "pickup_info": {k: report[k] for k in pickup_fields if k in report},
+            "created_at": case["created_at"],
+            "updated_at": case["updated_at"],
+        }
+    return {
+        "case_id": case["case_id"],
+        "status": case["status"],
+        "patient_responses": case.get("patient_responses", []),
+        "next_steps": _patient_next_steps(case["status"]),
+        "created_at": case["created_at"],
+        "updated_at": case["updated_at"],
+    }
+
+
 def _sync_runtime_halt(storage: BioWardStorage) -> None:
     halt_state = storage.get_halt_state()
     if halt_state["halted"]:
@@ -100,6 +144,11 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Pharmacist account has no verified pharmacy association.",
             )
+        if payload.case_id and storage.get_case(payload.case_id) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Case '{payload.case_id}' already exists.",
+            )
         _sync_runtime_halt(storage)
         report = payload.to_base44_report()
         agent = OrchestratorAgent(require_human_approval=True)
@@ -122,17 +171,20 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             else None
         )
 
-        storage.save_case(
-            case_id=result.case_id,
-            report=report,
-            status=persisted_status,
-            steps_taken=result.steps_taken,
-            reasoning_trace=result.reasoning_trace,
-            self_audit=self_audit_dict,
-            redacted_payload=result.redacted_payload,
-            escalation_reason=result.escalation_reason,
-            pharmacy_id=user.pharmacy_id,
-        )
+        try:
+            storage.save_case(
+                case_id=result.case_id,
+                report=report,
+                status=persisted_status,
+                steps_taken=result.steps_taken,
+                reasoning_trace=result.reasoning_trace,
+                self_audit=self_audit_dict,
+                redacted_payload=result.redacted_payload,
+                escalation_reason=result.escalation_reason,
+                pharmacy_id=user.pharmacy_id,
+            )
+        except DuplicateCaseError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
         storage.append_audit_log(
             case_id=result.case_id,
             item_id=f"case-{uuid.uuid4().hex[:8]}",
@@ -140,7 +192,9 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
             action="case_created",
             details={"status": persisted_status, "steps_taken": result.steps_taken},
         )
-        return storage.get_case(result.case_id)  # type: ignore[return-value]
+        saved_case = storage.get_case(result.case_id)
+        assert saved_case is not None
+        return _filter_case_for_role(saved_case, user.role)
 
     @app.get("/cases/{case_id}")
     def get_case(
@@ -166,7 +220,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
                 )
         case["approvals"] = storage.get_approvals_for_case(case_id)
         case["patient_responses"] = storage.get_patient_responses_for_case(case_id)
-        return case
+        return _filter_case_for_role(case, user.role)
 
     @app.post("/cases/{case_id}/patient-response")
     def submit_patient_response(
@@ -203,7 +257,7 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         assert updated is not None
         updated["approvals"] = storage.get_approvals_for_case(case_id)
         updated["patient_responses"] = storage.get_patient_responses_for_case(case_id)
-        return updated
+        return _filter_case_for_role(updated, user.role)
 
     @app.post("/cases/{case_id}/decision")
     def decide_case(

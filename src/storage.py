@@ -11,6 +11,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class DuplicateCaseError(Exception):
+    """Raised when attempting to create a case with an existing case_id."""
+
+
 class BioWardStorage:
     """Thread-safe SQLite persistence layer for BioWard."""
 
@@ -102,40 +106,33 @@ class BioWardStorage:
         pharmacy_id: Optional[str] = None,
     ) -> None:
         now = _utc_now()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO cases (
-                    case_id, report_json, status, steps_taken,
-                    reasoning_trace_json, self_audit_json,
-                    redacted_payload_json, escalation_reason,
-                    pharmacy_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(case_id) DO UPDATE SET
-                    report_json = excluded.report_json,
-                    status = excluded.status,
-                    steps_taken = excluded.steps_taken,
-                    reasoning_trace_json = excluded.reasoning_trace_json,
-                    self_audit_json = excluded.self_audit_json,
-                    redacted_payload_json = excluded.redacted_payload_json,
-                    escalation_reason = excluded.escalation_reason,
-                    pharmacy_id = COALESCE(excluded.pharmacy_id, cases.pharmacy_id),
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    case_id,
-                    json.dumps(report),
-                    status,
-                    steps_taken,
-                    json.dumps(reasoning_trace),
-                    json.dumps(self_audit) if self_audit is not None else None,
-                    json.dumps(redacted_payload) if redacted_payload is not None else None,
-                    escalation_reason,
-                    pharmacy_id,
-                    now,
-                    now,
-                ),
-            )
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO cases (
+                        case_id, report_json, status, steps_taken,
+                        reasoning_trace_json, self_audit_json,
+                        redacted_payload_json, escalation_reason,
+                        pharmacy_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        case_id,
+                        json.dumps(report),
+                        status,
+                        steps_taken,
+                        json.dumps(reasoning_trace),
+                        json.dumps(self_audit) if self_audit is not None else None,
+                        json.dumps(redacted_payload) if redacted_payload is not None else None,
+                        escalation_reason,
+                        pharmacy_id,
+                        now,
+                        now,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateCaseError(f"Case '{case_id}' already exists.") from exc
 
     def update_case_status(
         self,

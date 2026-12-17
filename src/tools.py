@@ -134,6 +134,40 @@ AUDIT_LOGGER = DecisionAuditLogger()
 
 # Synthetic patient fixtures (diverse naming conventions & realistic edge cases; zero real PHI).
 SYNTHETIC_DATABRICKS_PATIENTS: Dict[str, Dict[str, Any]] = {
+    "BW-1043": {
+        "patient_id": "BW-1043",
+        "demographics": {
+            "full_name": "Jordan Rivera",
+            "dob": "1990-07-14",
+            "phone_number": "+1-951-555-0143",
+            "primary_city": "Riverside, CA",
+            "insurance_member_id": "SYN-BW-104300",
+            "insurer": "Mock Pacific Health",
+        },
+        "prescription_timestamps": [
+            {
+                "rx_id": "6b0f596dc72da8af23eaf211",
+                "medication": "Albuterol 90 mcg",
+                "pharmacy_location": "BioWard Pharmacy · Riverside",
+                "submitted_at": "2026-12-17T12:00:00-08:00",
+                "status": "flagged_suspicious_pickup",
+            },
+        ],
+        "location_alibi": {
+            "verified_home_city": "San Diego, CA",
+            "recent_badge_or_clinic_check_in": "San Diego Outpatient Clinic at 2026-12-17T11:40:00-08:00",
+            "distance_from_flagged_pharmacy_miles": 98,
+        },
+        # Raw PHI that MUST be stripped under California CMIA before external insurance reporting.
+        "raw_medical_history_phi": {
+            "diagnoses": [
+                "Mild Persistent Asthma (J45.30)",
+            ],
+            "clinical_notes": "Synthetic demonstration record for Base44 staging integration.",
+            "unrelated_medications": ["Loratadine 10mg"],
+            "lab_results": {"PeakFlow": "420 L/min"},
+        },
+    },
     "PAT-1001": {
         "patient_id": "PAT-1001",
         "demographics": {
@@ -248,6 +282,18 @@ SYNTHETIC_DATABRICKS_PATIENTS: Dict[str, Dict[str, Any]] = {
 }
 
 SYNTHETIC_MFA_RESPONSES: Dict[str, Dict[str, Any]] = {
+    "+1-951-555-0143": {
+        "consent_granted": True,
+        "patient_confirmed_transaction": False,
+        "response_status": "UNAUTHORIZED_CONFIRMED",
+        "captured_html5_location": {
+            "city": "San Diego, CA",
+            "approx_coords": "32.7157,-117.1611",
+            "accuracy_meters": 35,
+            "captured_at": "2026-12-17T12:03:00-08:00",
+        },
+        "note": "Synthetic BW-1043 demonstration: patient denied Riverside pickup and shared San Diego HTML5 location.",
+    },
     "+1-415-555-0142": {
         "consent_granted": True,
         "patient_confirmed_transaction": False,
